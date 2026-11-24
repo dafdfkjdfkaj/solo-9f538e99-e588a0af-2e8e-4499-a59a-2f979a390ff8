@@ -36,6 +36,8 @@ class DrillRequest(BaseModel):
     auto_switch_on_pause: bool = False
     switch_version: str = Field(default="v2", pattern=r"^[A-Za-z0-9_-]{1,32}$")
     pause_fraction: float = Field(default=0.75, gt=0, lt=1)
+    verify_blocks: bool = False
+    corrupt_block_index: Optional[int] = Field(default=None, ge=0)
 
 
 def create_app(
@@ -201,6 +203,42 @@ def create_app(
             except httpx.HTTPError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"ok": True, "origin": result, "state": await full_state()}
+
+    @app.post("/api/drill/corrupt")
+    async def drill_corrupt(block_index: Optional[int] = None) -> dict:
+        """Damage one block at the origin without restarting the drill."""
+        if block_index is not None and block_index < 0:
+            raise HTTPException(status_code=422, detail="block_index must be >= 0")
+        if origin_store is not None:
+            try:
+                result = origin_store.configure_corruption(block_index)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(10.0)
+                ) as client:
+                    params = (
+                        {"block_index": block_index}
+                        if block_index is not None
+                        else None
+                    )
+                    resp = await client.post(
+                        app.state.origin_base + "/origin/corrupt", params=params
+                    )
+                    resp.raise_for_status()
+                    result = resp.json().get("corruption")
+            except httpx.HTTPStatusError as exc:
+                detail = "block_index is invalid for the origin"
+                try:
+                    detail = str(exc.response.json().get("detail", detail))
+                except ValueError:
+                    pass
+                raise HTTPException(status_code=422, detail=detail) from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"ok": True, "corruption": result, "state": await full_state()}
 
     @app.get("/api/origin")
     async def origin_state() -> dict:

@@ -20,6 +20,7 @@ from app.drill import DrillParams, DrillRun
 from app.main import create_app
 from app.origin import OriginStore
 from app.retention import RetentionBuffer
+from app.verify import BLOCK_BYTES, block_count
 
 
 def _free_port() -> int:
@@ -202,3 +203,181 @@ def test_origin_serves_200_when_if_range_stale(server):
         assert resp.headers["etag"] == store.get("v2").etag
         assert len(resp.content) == store.get("v2").size
         assert resp.headers["x-if-range-matched"] == "false"
+
+
+# ------------------------------------------------------------ block checking
+def _checked_drill(server, **overrides) -> dict:
+    payload = {"verify_blocks": True}
+    payload.update(overrides)
+    return _run_drill(server[1], server[0].state.origin_store, **payload)
+
+
+def test_block_verified_drill_completes_and_reports_overhead(server):
+    app, base = server
+    size = 512 * 1024
+    snap = _checked_drill(server)
+    assert snap["outcome"] == "both_complete"
+    assert snap["verify"]["status"] == "ok"
+    assert snap["verify"]["failed_block"] is None
+    assert snap["verify"]["verified_blocks"] == block_count(size)
+    assert snap["verify"]["verified_bytes"] == size
+    assert snap["fast"]["verification"]["result"] == "match"
+    assert snap["slow"]["verification"]["result"] == "match"
+    # 8 blocks => one 256-byte manifest, exactly one extra request.
+    assert snap["verify"]["manifest"]["requests"] == 1
+    assert snap["verify"]["manifest"]["bytes_received"] == 8 * 32
+    assert snap["origin"]["main_requests"] == 1
+    assert snap["verification_overhead"]["manifest_requests"] == 1
+
+
+def test_first_block_corruption_stops_before_anything_is_delivered(server):
+    app, base = server
+    snap = _checked_drill(server, corrupt_block_index=0)
+    origin = app.state.origin_store.stats()
+    assert snap["outcome"] == "block_failed"
+    assert snap["stop"]["reason_kind"] == "block_invalid"
+    assert snap["verify"]["failed_block"]["index"] == 0
+    assert snap["verify"]["failed_block"]["start"] == 0
+    assert snap["verify"]["failed_block"]["end"] == BLOCK_BYTES - 1
+    assert snap["fast"]["received_bytes"] == 0
+    assert snap["slow"]["received_bytes"] == 0
+    assert snap["slow"]["resumed"] is False
+    assert snap["slow"]["backfill"]["attempted"] is False
+    # A single 4 KiB digest batch is the most it can have fetched.
+    assert snap["verify"]["manifest"]["bytes_received"] <= 4096
+    assert snap["verification_overhead"]["total_bytes"] <= 8 * 1024
+
+
+def test_mid_stream_corruption_drops_the_block_and_everything_after(server):
+    app, base = server
+    snap = _checked_drill(server, corrupt_block_index=5)
+    bad = snap["verify"]["failed_block"]
+    assert snap["outcome"] == "block_failed"
+    assert bad["index"] == 5
+    assert bad["start"] == 5 * BLOCK_BYTES
+    assert bad["end"] == 6 * BLOCK_BYTES - 1
+    # Only the verified prefix reached the routes.
+    assert snap["fast"]["received_bytes"] == 5 * BLOCK_BYTES
+    assert snap["slow"]["received_bytes"] == 5 * BLOCK_BYTES
+    assert snap["slow"]["resumed"] is False
+    assert snap["slow"]["backfill"]["status"] == "not_needed"
+    # Nothing after the bad block was delivered to the retention buffer.
+    assert snap["retention"]["peak_bytes"] == 0
+
+
+def test_corruption_during_backfill_stops_the_slow_route(server):
+    """A bad block that only the backfill re-reads is still rejected."""
+    import asyncio
+
+    import httpx
+
+    app, base = server
+    size = 512 * 1024
+    params = DrillParams.from_payload(
+        {
+            "size_bytes": size,
+            "chunk_size": 32 * 1024,
+            "chunk_delay_ms": 1,
+            "retention_bytes": 8 * 1024,
+            "retention_memory_bytes": 4 * 1024,
+            "backfill_bytes": 256 * 1024,
+            "pause_fraction": 0.75,
+            "verify_blocks": True,
+        }
+    )
+
+    async def go():
+        run = DrillRun(params, base)
+        run.start()
+        deadline = time.time() + 30
+        while run.status == "running" and time.time() < deadline:
+            await asyncio.sleep(0.001)
+            if run.phase == "backfill" and not run.backfill.get("corrupted"):
+                # Damage a block the main download already delivered, so only
+                # the backfill can observe it.
+                app.state.origin_store.configure_corruption(7)
+                run.backfill["corrupted"] = True
+        assert run.status != "running"
+        snap = run.snapshot()
+        snap["origin"] = app.state.origin_store.stats()
+        return snap
+
+    snap = asyncio.run(go())
+    assert snap["slow"]["backfill"]["attempted"] is True
+    assert snap["outcome"] == "block_failed"
+    assert snap["verify"]["failed_block"]["index"] == 7
+    assert snap["fast"]["received_bytes"] == size  # main body already fine
+    assert snap["slow"]["received_bytes"] < size
+
+
+def test_version_swap_keeps_checking_against_main_download_etag(server):
+    app, base = server
+    snap = _checked_drill(
+        server,
+        retention_bytes=8 * 1024,
+        retention_memory_bytes=4 * 1024,
+        backfill_bytes=256 * 1024,
+        auto_switch_on_pause=True,
+    )
+    assert snap["origin_switch"]["triggered"] is True
+    assert snap["origin"]["current_version"] == "v2"
+    # Digests were still resolved via the main download's strong v1 ETag.
+    manifest = snap["verify"]["manifest"]
+    assert manifest["etag"] == snap["main"]["etag"]
+    assert manifest["etag_verified"] is True
+    assert snap["verify"]["failed_block"] is None
+    assert snap["slow"]["backfill"]["status"] == "rejected"
+    assert snap["slow"]["backfill"]["rejected_reason"] != "digest_unavailable"
+    assert snap["outcome"] == "slow_missing"
+    assert snap["fast"]["verification"]["result"] == "match"
+
+
+def test_unavailable_digests_are_reported_and_stop_the_drill(server, monkeypatch):
+    app, base = server
+    store = app.state.origin_store
+
+    def no_digests(etag):
+        return None
+
+    monkeypatch.setattr(store, "version_by_etag", no_digests)
+    snap = _checked_drill(server)
+    assert snap["outcome"] == "block_failed"
+    assert snap["stop"]["reason_kind"] == "block_invalid"
+    assert snap["verify"]["failed_block"]["kind"] == "digest_unavailable"
+    assert "无法校验" in snap["verify"]["error"]
+    # Bytes already verified before the digest outage may be delivered, but
+    # the reflected shard never gets anything after it.
+    assert snap["slow"]["resumed"] is False
+    assert snap["slow"]["backfill"]["attempted"] is False
+    assert snap["fast"]["received_bytes"] < snap["total_bytes"]
+
+
+def test_checked_mode_keeps_plain_get_and_range_behaviour(server):
+    import httpx
+
+    app, base = server
+    store: OriginStore = app.state.origin_store
+    v1 = store.get("v1")
+    store.configure_corruption(0)
+    with httpx.Client(base_url=base, timeout=10) as client:
+        full = client.get("/origin/layer")
+        assert full.status_code == 200
+        assert len(full.content) == v1.size
+        assert full.headers["etag"] == v1.etag
+        # The damaged bytes are still the same length, but they differ.
+        assert full.content[: BLOCK_BYTES] != v1.data[: BLOCK_BYTES]
+        assert full.content[BLOCK_BYTES:] == v1.data[BLOCK_BYTES:]
+        partial = client.get(
+            "/origin/layer", headers={"Range": f"bytes=0-{BLOCK_BYTES - 1}"}
+        )
+        assert partial.status_code == 206
+        assert len(partial.content) == BLOCK_BYTES
+        assert partial.headers["content-range"] == f"bytes 0-{BLOCK_BYTES - 1}/{v1.size}"
+        assert (
+            partial.headers["x-content-sha256"] == v1.sha256
+        )  # metadata is the original
+        plain = client.get(
+            "/origin/layer", headers={"Range": f"bytes={BLOCK_BYTES}-{2 * BLOCK_BYTES - 1}"}
+        )
+        assert plain.status_code == 206
+        assert plain.content == v1.data[BLOCK_BYTES : 2 * BLOCK_BYTES]

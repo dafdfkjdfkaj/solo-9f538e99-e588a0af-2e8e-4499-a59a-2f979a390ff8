@@ -23,9 +23,12 @@
       <label>其中内存部分 (字节)<input name="retention_memory_bytes" type="number" value="524288" min="0" step="1024"></label>
       <label>额外回源正文额度 (字节)<input name="backfill_bytes" type="number" value="2097152" min="0" step="1024"></label>
       <label>慢端暂停点（占总量比例）<input name="pause_fraction" type="number" value="0.75" min="0.05" max="0.95" step="0.05"></label>
+      <label class="check"><input name="verify_blocks" type="checkbox"> 逐块校验（每 64 KiB 核对 SHA-256，末块按实长）</label>
+      <label>让源站发坏哪一块（块序号，留空=不损坏）<input name="corrupt_block_index" type="number" value="" min="0" step="1" placeholder="例如 3"></label>
       <label class="check"><input name="auto_switch_on_pause" type="checkbox"> 慢端暂停时自动把源站换成等长新版</label>
       <div class="actions">
         <button id="start-btn" type="submit">开始演练</button>
+        <button id="corrupt-btn" type="button" class="secondary">按上方序号只损坏该块</button>
         <button id="switch-btn" type="button" class="secondary">立即换版（v1↔v2）</button>
         <button id="reset-btn" type="button" class="ghost">重置</button>
       </div>
@@ -42,6 +45,25 @@
       <div><span class="k">主下载强 ETag</span><span id="main-etag" class="v mono">-</span></div>
       <div><span class="k">原版 SHA-256</span><span id="expected-sha" class="v mono">-</span></div>
       <div><span class="k">耗时</span><span id="elapsed" class="v">-</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>逐块校验</h2>
+    <div id="verify-summary" class="verify-summary pending">未启用</div>
+    <div class="status-grid">
+      <div><span class="k">块大小 / 总块数</span><span id="verify-blocks" class="v mono">-</span></div>
+      <div><span class="k">已校验块数</span><span id="verify-count" class="v mono">-</span></div>
+      <div><span class="k">已校验正文</span><span id="verify-bytes" class="v mono">-</span></div>
+      <div><span class="k">坏块字节区间</span><span id="verify-bad" class="v mono">-</span></div>
+      <div><span class="k">无法校验的原因</span><span id="verify-reason" class="v">-</span></div>
+      <div><span class="k">块摘要来源（主下载 ETag）</span><span id="verify-etag" class="v mono">-</span></div>
+    </div>
+    <div class="route-detail">
+      <div><span class="k">额外校验数据</span><span id="verify-overhead" class="v mono">0</span></div>
+      <div><span class="k">其中块摘要 / 补段复用前缀</span><span id="verify-overhead-split" class="v mono">0 / 0</span></div>
+      <div><span class="k">额外校验请求数</span><span id="verify-requests" class="v mono">0</span></div>
+      <div><span class="k">源站块摘要实发</span><span id="verify-origin-manifest" class="v mono">0</span></div>
     </div>
   </section>
 
@@ -84,6 +106,7 @@
       <div><span class="k">源站累计实发</span><span id="origin-sent" class="v mono">0</span></div>
       <div><span class="k">主下载 / 补段请求数</span><span id="origin-reqs" class="v">0 / 0</span></div>
       <div><span class="k">源站当前版本</span><span id="origin-version" class="v">v1</span></div>
+      <div><span class="k">源站损坏块</span><span id="origin-corrupt" class="v mono">无</span></div>
       <div><span class="k">网关暂存峰值</span><span id="retention-peak" class="v mono">0</span></div>
       <div><span class="k">其中内存 / 磁盘峰值</span><span id="retention-split" class="v mono">0 / 0</span></div>
       <div><span class="k">暂存额度 / 已用</span><span id="retention-used" class="v mono">0 / 0</span></div>

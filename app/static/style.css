@@ -77,7 +77,18 @@ table.routes th { color: var(--muted); font-size: 12px; font-weight: 500; }
 
 .match { color: var(--fast); }
 .mismatch, .incomplete { color: var(--bad); }
+.stopped { color: var(--slow); }
 .pending { color: var(--muted); }
+
+.verify-summary {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #0d1117;
+}
+.verify-summary.match { border-color: rgba(63, 185, 80, .5); color: #7ee787; }
+.verify-summary.bad { border-color: rgba(248, 81, 73, .6); background: rgba(248, 81, 73, .1); color: #ffb3ae; }
 
 .route-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px 22px; margin-top: 14px; }
 

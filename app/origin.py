@@ -9,6 +9,12 @@ starts; therefore an in-flight response keeps serving the old version after
 Range requests are conditional (``If-Range`` with the strong ETag).  An old
 ETag after a version swap makes the origin fall back to a full ``200`` response
 for the *new* version, which is exactly what a correct gateway must detect.
+
+The origin can also be told to damage one 64 KiB block (``corrupt_block_index``).
+The damaged bytes are what the body endpoints send, while the strong ETag,
+``X-Content-SHA256`` and the per-block digest manifest stay those of the
+*original* body.  That lets the drill model "bad bytes on the wire with good
+metadata" without pretending the origin itself is inconsistent.
 """
 
 from __future__ import annotations
@@ -25,6 +31,17 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
+from .verify import (
+    BLOCK_BYTES,
+    DIGEST_BYTES,
+    DIGEST_BATCH_BLOCKS,
+    block_bounds,
+    block_count,
+    build_digest_manifest,
+)
+
+_CORRUPT_TABLE = bytes(value ^ 0xFF for value in range(256))
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
@@ -36,6 +53,7 @@ class OriginVersion:
     data: bytes
     sha256: str
     etag: str
+    manifest: bytes
 
     @property
     def size(self) -> int:
@@ -46,8 +64,17 @@ def build_version(name: str, size: int, seed: int) -> OriginVersion:
     rng = random.Random(seed)
     data = rng.randbytes(size)
     digest = hashlib.sha256(data).hexdigest()
+    # The manifest is always computed from the original body, before any
+    # simulated corruption is applied to the wire.
+    manifest = build_digest_manifest(data)
     # A quoted value without the W/ prefix is a strong validator.
-    return OriginVersion(name=name, data=data, sha256=digest, etag=f'"{name}-{digest}"')
+    return OriginVersion(
+        name=name,
+        data=data,
+        sha256=digest,
+        etag=f'"{name}-{digest}"',
+        manifest=manifest,
+    )
 
 
 @dataclass
@@ -77,6 +104,7 @@ class OriginStore:
             "v2": build_version("v2", size, seed=20261124),
         }
         self._current_name = "v1"
+        self._corrupt_block_index: Optional[int] = None
         self._lock = threading.Lock()
         self._reset_stats_locked()
 
@@ -84,6 +112,8 @@ class OriginStore:
     def _reset_stats_locked(self) -> None:
         self._main_requests = 0
         self._range_requests = 0
+        self._manifest_requests = 0
+        self._manifest_bytes_sent = 0
         self._bytes_sent = 0
         self._request_seq = 0
         self._requests: list[_RequestRecord] = []
@@ -97,6 +127,62 @@ class OriginStore:
                 }
             self._current_name = "v1"
             self._reset_stats_locked()
+            self._corrupt_block_index = None
+
+    def configure_corruption(self, block_index: Optional[int]) -> dict:
+        """Damage one block on the wire; metadata keeps the original digests."""
+        with self._lock:
+            size = self._versions["v1"].size
+            if block_index is not None:
+                count = block_count(size)
+                if not 0 <= block_index < count:
+                    raise ValueError(
+                        f"block_index must be between 0 and {count - 1}"
+                    )
+            self._corrupt_block_index = block_index
+            info = None
+            if block_index is not None:
+                start, end = block_bounds(block_index, size)
+                info = {
+                    "block_index": block_index,
+                    "start": start,
+                    "end": end,
+                    "length": end - start + 1,
+                }
+            return info
+
+    def corruption(self) -> Optional[dict]:
+        with self._lock:
+            return self._corruption_locked()
+
+    def _corruption_locked(self) -> Optional[dict]:
+        index = self._corrupt_block_index
+        if index is None:
+            return None
+        size = self._versions["v1"].size
+        start, end = block_bounds(index, size)
+        return {
+            "block_index": index,
+            "start": start,
+            "end": end,
+            "length": end - start + 1,
+            "block_bytes": BLOCK_BYTES,
+            "blocks": block_count(size),
+        }
+
+    def version_by_etag(self, etag: Optional[str]) -> Optional[OriginVersion]:
+        """Resolve a strong ETag to its retained version (old versions too).
+
+        Manifest requests use this so that, after a swap, the gateway can keep
+        verifying against the version named by the main response's ETag.
+        """
+        if not etag:
+            return None
+        with self._lock:
+            for version in self._versions.values():
+                if version.etag == etag:
+                    return version
+        return None
 
     def current(self) -> OriginVersion:
         with self._lock:
@@ -157,14 +243,20 @@ class OriginStore:
                 self._main_requests += 1
             elif kind == "range":
                 self._range_requests += 1
+            elif kind == "manifest":
+                self._manifest_requests += 1
             return record
 
-    def record_sent(self, record: _RequestRecord, amount: int) -> None:
+    def record_sent(
+        self, record: _RequestRecord, amount: int, *, manifest: bool = False
+    ) -> None:
         if amount <= 0:
             return
         with self._lock:
             record.bytes_sent += amount
             self._bytes_sent += amount
+            if manifest:
+                self._manifest_bytes_sent += amount
 
     def finish_request(self, record: _RequestRecord, outcome: str = "ok") -> None:
         with self._lock:
@@ -180,8 +272,13 @@ class OriginStore:
                 "current_sha256": current.sha256,
                 "main_requests": self._main_requests,
                 "range_requests": self._range_requests,
+                "manifest_requests": self._manifest_requests,
+                "manifest_bytes_sent": self._manifest_bytes_sent,
                 "total_requests": len(self._requests),
                 "bytes_sent": self._bytes_sent,
+                "corruption": self._corruption_locked(),
+                "block_bytes": BLOCK_BYTES,
+                "blocks": block_count(current.size),
                 "requests": [
                     {
                         "id": r.id,
@@ -208,6 +305,7 @@ class OriginStore:
                     "size": v.size,
                     "sha256": v.sha256,
                     "etag": v.etag,
+                    "blocks": block_count(v.size),
                 }
                 for v in self._versions.values()
             ]
@@ -240,14 +338,56 @@ def _stream_body(
     start: int,
     end: int,
     record: _RequestRecord,
+    corrupt_block_index: Optional[int] = None,
 ):
     async def generator():
         try:
             pos = start
             while pos <= end:
-                chunk = version.data[pos : min(pos + store.chunk_size, end + 1)]
-                pos += len(chunk)
+                stop = min(pos + store.chunk_size, end + 1)
+                if corrupt_block_index is not None:
+                    block_start, block_end = block_bounds(
+                        corrupt_block_index, version.size
+                    )
+                    bad_start = max(pos, block_start)
+                    bad_end = min(stop, block_end + 1)
+                    if bad_start >= bad_end:
+                        chunk = version.data[pos:stop]
+                    else:
+                        # The damaged bytes replace the block on the wire, while
+                        # the length (and every digest) stays the original one.
+                        chunk = (
+                            version.data[pos:bad_start]
+                            + version.data[bad_start:bad_end].translate(_CORRUPT_TABLE)
+                            + version.data[bad_end:stop]
+                        )
+                else:
+                    chunk = version.data[pos:stop]
+                pos = stop
                 store.record_sent(record, len(chunk))
+                yield chunk
+                await asyncio.sleep(0)
+            store.finish_request(record, "ok")
+        except (asyncio.CancelledError, GeneratorExit):
+            store.finish_request(record, "aborted")
+            raise
+
+    return generator()
+
+
+def _stream_manifest(
+    store: OriginStore,
+    version: OriginVersion,
+    start: int,
+    end: int,
+    record: _RequestRecord,
+):
+    async def generator():
+        try:
+            payload = version.manifest[start : end + 1]
+            for offset in range(0, len(payload), store.chunk_size):
+                chunk = payload[offset : offset + store.chunk_size]
+                store.record_sent(record, len(chunk), manifest=True)
                 yield chunk
                 await asyncio.sleep(0)
             store.finish_request(record, "ok")
@@ -266,6 +406,8 @@ def make_origin_router(store: OriginStore) -> APIRouter:
         # Snapshot the version before streaming.  This is what keeps an
         # already-started main download on the old bytes after a swap.
         version = store.current()
+        corruption = store.corruption()
+        corrupt_block = corruption["block_index"] if corruption else None
         range_header = request.headers.get("range")
         if_range = request.headers.get("if-range")
 
@@ -288,7 +430,9 @@ def make_origin_router(store: OriginStore) -> APIRouter:
                 "X-If-Range-Matched": "false",
             }
             return StreamingResponse(
-                _stream_body(store, version, 0, version.size - 1, record),
+                _stream_body(
+                    store, version, 0, version.size - 1, record, corrupt_block
+                ),
                 status_code=200,
                 headers=headers,
                 media_type="application/octet-stream",
@@ -331,7 +475,7 @@ def make_origin_router(store: OriginStore) -> APIRouter:
                 "X-If-Range-Matched": "true" if if_range else "not_sent",
             }
             return StreamingResponse(
-                _stream_body(store, version, start, end, record),
+                _stream_body(store, version, start, end, record, corrupt_block),
                 status_code=206,
                 headers=headers,
                 media_type="application/octet-stream",
@@ -352,11 +496,134 @@ def make_origin_router(store: OriginStore) -> APIRouter:
             "X-Origin-Version": version.name,
         }
         return StreamingResponse(
-            _stream_body(store, version, 0, version.size - 1, record),
+            _stream_body(store, version, 0, version.size - 1, record, corrupt_block),
             status_code=200,
             headers=headers,
             media_type="application/octet-stream",
         )
+
+    @router.get("/manifest")
+    async def get_manifest(request: Request):
+        """Raw per-block SHA-256 digests of the version named by ``etag``.
+
+        The optional ``etag`` query parameter pins the version: the origin
+        resolves it even after a swap, so a gateway verifying a main download
+        that started on ``v1`` keeps getting ``v1`` digests.  Without it the
+        current version is used.  ``If-Range`` is honoured the same way as for
+        the body: a mismatch falls back to a full ``200`` of another version,
+        which the gateway rejects.
+        """
+        etag = request.query_params.get("etag")
+        version = store.version_by_etag(etag) if etag else store.current()
+        if version is None:
+            raise HTTPException(status_code=404, detail="unknown etag")
+        manifest_bytes = len(version.manifest)
+        range_header = request.headers.get("range")
+        if_range = request.headers.get("if-range")
+
+        if range_header and if_range is not None and if_range != version.etag:
+            record = store.begin_request(
+                kind="manifest",
+                range_header=range_header,
+                if_range=if_range,
+                version=version,
+                status=200,
+            )
+            headers = {
+                "ETag": version.etag,
+                "Content-Length": str(manifest_bytes),
+                "Accept-Ranges": "bytes",
+                "X-Content-SHA256": version.sha256,
+                "X-Origin-Version": version.name,
+                "X-Block-Bytes": str(BLOCK_BYTES),
+                "X-If-Range-Matched": "false",
+            }
+            return StreamingResponse(
+                _stream_manifest(store, version, 0, manifest_bytes - 1, record),
+                status_code=200,
+                headers=headers,
+                media_type="application/octet-stream",
+            )
+
+        if range_header:
+            parsed = _parse_range(range_header, manifest_bytes)
+            if parsed is None:
+                record = store.begin_request(
+                    kind="manifest",
+                    range_header=range_header,
+                    if_range=if_range,
+                    version=version,
+                    status=416,
+                )
+                store.finish_request(record, "invalid_range")
+                return Response(
+                    status_code=416,
+                    headers={
+                        "Content-Range": f"bytes */{manifest_bytes}",
+                        "ETag": version.etag,
+                        "X-Origin-Version": version.name,
+                    },
+                )
+            start, end = parsed
+            record = store.begin_request(
+                kind="manifest",
+                range_header=range_header,
+                if_range=if_range,
+                version=version,
+                status=206,
+            )
+            headers = {
+                "ETag": version.etag,
+                "Content-Length": str(end - start + 1),
+                "Content-Range": f"bytes {start}-{end}/{manifest_bytes}",
+                "Accept-Ranges": "bytes",
+                "X-Content-SHA256": version.sha256,
+                "X-Origin-Version": version.name,
+                "X-Block-Bytes": str(BLOCK_BYTES),
+                "X-If-Range-Matched": "true" if if_range else "not_sent",
+            }
+            return StreamingResponse(
+                _stream_manifest(store, version, start, end, record),
+                status_code=206,
+                headers=headers,
+                media_type="application/octet-stream",
+            )
+
+        record = store.begin_request(
+            kind="manifest",
+            range_header=None,
+            if_range=None,
+            version=version,
+            status=200,
+        )
+        headers = {
+            "ETag": version.etag,
+            "Content-Length": str(manifest_bytes),
+            "Accept-Ranges": "bytes",
+            "X-Content-SHA256": version.sha256,
+            "X-Origin-Version": version.name,
+            "X-Block-Bytes": str(BLOCK_BYTES),
+        }
+        return StreamingResponse(
+            _stream_manifest(store, version, 0, manifest_bytes - 1, record),
+            status_code=200,
+            headers=headers,
+            media_type="application/octet-stream",
+        )
+
+    @router.post("/corrupt")
+    async def corrupt_block(block_index: Optional[int] = None):
+        """Damage one 64 KiB block on the wire; ``block_index`` clears it.
+
+        Digests (whole-body SHA-256, ETag and the per-block manifest) are
+        computed from the original body, so this models bad bytes arriving
+        with correct metadata.
+        """
+        try:
+            info = store.configure_corruption(block_index)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "corruption": info, "state": store.stats()}
 
     @router.post("/switch")
     async def switch_version(version: str = "v2"):

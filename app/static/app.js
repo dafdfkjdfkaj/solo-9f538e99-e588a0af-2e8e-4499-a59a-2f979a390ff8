@@ -29,6 +29,7 @@
   function formPayload() {
     const data = new FormData(form);
     const num = (name) => Number(data.get(name));
+    const rawBlock = String(data.get("corrupt_block_index") || "").trim();
     return {
       size_bytes: num("size_bytes"),
       chunk_size: num("chunk_size"),
@@ -37,6 +38,8 @@
       retention_memory_bytes: num("retention_memory_bytes"),
       backfill_bytes: num("backfill_bytes"),
       pause_fraction: Number(data.get("pause_fraction")),
+      verify_blocks: data.get("verify_blocks") === "on" || rawBlock !== "",
+      corrupt_block_index: rawBlock === "" ? null : Number(rawBlock),
       auto_switch_on_pause: data.get("auto_switch_on_pause") === "on",
       switch_version: "v2",
     };
@@ -45,6 +48,7 @@
   function verifyClass(result) {
     if (result === "match") return "match";
     if (result === "mismatch" || result === "incomplete") return "incomplete";
+    if (result === "stopped") return "stopped";
     return "pending";
   }
 
@@ -52,10 +56,78 @@
     if (!v || !v.actual || v.result === "pending") {
       el.textContent = "待运行"; el.className = "pending"; el.title = ""; return;
     }
-    const label = v.result === "match" ? "通过" : v.result === "incomplete" ? "未收齐" : "不匹配";
+    const label = v.result === "match" ? "通过" :
+                  v.result === "incomplete" ? "未收齐" :
+                  v.result === "stopped" ? "已停止" : "不匹配";
     el.textContent = `${label} · ${v.actual ? v.actual.slice(0, 16) + "…" : "-"}`;
     el.title = `expected ${v.expected || "-"}\nactual   ${v.actual || "-"}`;
     el.className = verifyClass(v.result);
+  }
+
+  function renderBlockVerify(state) {
+    const v = state.verify || { enabled: false };
+    const summary = $("verify-summary");
+    const failed = v.failed_block;
+    if (!v.enabled) {
+      summary.textContent = "未启用（本次演练未做逐块校验）";
+      summary.className = "verify-summary pending";
+      $("verify-blocks").textContent = "-";
+      $("verify-count").textContent = "-";
+      $("verify-bytes").textContent = "-";
+      $("verify-bad").textContent = "-";
+      $("verify-reason").textContent = "-";
+      $("verify-etag").textContent = "-";
+      $("verify-overhead").textContent = "0";
+      $("verify-overhead-split").textContent = "0 / 0";
+      $("verify-requests").textContent = "0";
+      $("origin-corrupt").textContent = "无";
+      return;
+    }
+    $("verify-blocks").textContent =
+      `${fmt(v.block_bytes || 0)} / ${fmt(v.total_blocks || 0)}`;
+    $("verify-count").textContent =
+      `${fmt(v.verified_blocks || 0)}${v.status === "failed" || v.status === "unverifiable" ? "（已中止）" : ""}`;
+    $("verify-bytes").textContent = fmt(v.verified_bytes || 0);
+    $("verify-reason").textContent = failed ? (v.error || failed.reason) : "无";
+    $("verify-etag").textContent = (v.manifest && v.manifest.etag) || "-";
+    if (failed) {
+      $("verify-bad").textContent = failed.length
+        ? `${failed.start}-${failed.end}（${fmt(failed.length)}B，第 ${failed.index} 块）`
+        : `第 ${failed.index} 块起（无法校验）`;
+    } else if (v.status === "ok") {
+      $("verify-bad").textContent = "无";
+    } else {
+      $("verify-bad").textContent = "-";
+    }
+    if (failed) {
+      const why = failed.kind === "digest_unavailable" ? "无法校验" : "发现坏块";
+      summary.textContent =
+        `${why}：第 ${failed.index} 块` +
+        (failed.length ? `（${fmt(failed.start)}-${fmt(failed.end)} 字节）` : "") +
+        "，已立即停止传输";
+      summary.className = "verify-summary bad";
+    } else if (v.status === "ok") {
+      summary.textContent =
+        `全部 ${fmt(v.total_blocks)} 块校验通过，末块按实长核对`;
+      summary.className = "verify-summary match";
+    } else {
+      summary.textContent = "校验进行中…";
+      summary.className = "verify-summary pending";
+    }
+
+    const ov = state.verification_overhead || {};
+    $("verify-overhead").textContent = fmt(ov.total_bytes || 0);
+    $("verify-overhead-split").textContent =
+      `${fmt(ov.manifest_bytes || 0)} / ${fmt(ov.prefix_reused_bytes || 0)}`;
+    $("verify-requests").textContent = fmt(ov.requests || 0);
+    $("verify-origin-manifest").textContent = fmt(
+      (state.origin || {}).manifest_bytes_sent || 0
+    );
+
+    const corrupt = (state.origin || {}).corruption;
+    $("origin-corrupt").textContent = corrupt
+      ? `第 ${corrupt.block_index} 块（${fmt(corrupt.start)}-${fmt(corrupt.end)}）`
+      : "无";
   }
 
   function renderEvents(events) {
@@ -83,6 +155,7 @@
     $("outcome").textContent =
       state.outcome === "both_complete" ? "两路均收齐（both_complete）" :
       state.outcome === "slow_missing" ? "仅慢端缺段（slow_missing）" :
+      state.outcome === "block_failed" ? "坏块/无法校验，已停传（block_failed）" :
       state.outcome === "pending" ? "运行中/待运行" : (state.outcome || "-");
     $("total-bytes").textContent = total ? fmt(total) : "-";
     const main = state.main || {};
@@ -127,6 +200,19 @@
     $("origin-version").textContent = origin.current_version || "-";
     if (origin.current_version) currentOriginVersion = origin.current_version;
 
+    renderBlockVerify(state);
+
+    const stop = state.stop || {};
+    if (stop.stopped) {
+      showNotice(`已停止：${stop.reason || ""}`, "error");
+    } else if (state.error) {
+      showNotice(`演练出错：${state.error}`);
+    } else if (state.origin_error) {
+      showNotice(`源站状态读取失败：${state.origin_error}`, "info");
+    } else {
+      clearNotice();
+    }
+
     const ret = state.retention || {};
     $("retention-peak").textContent = fmt(ret.peak_bytes || 0);
     $("retention-split").textContent = `${fmt(ret.peak_memory_bytes || 0)} / ${fmt(ret.peak_disk_bytes || 0)}`;
@@ -143,10 +229,6 @@
     }
 
     renderEvents(state.events);
-
-    if (state.error) showNotice(`演练出错：${state.error}`);
-    else if (state.origin_error) showNotice(`源站状态读取失败：${state.origin_error}`, "info");
-    else clearNotice();
   }
 
   async function poll() {
@@ -194,6 +276,29 @@
   });
 
   let currentOriginVersion = "v1";
+
+  $("corrupt-btn").addEventListener("click", async () => {
+    const raw = String(new FormData(form).get("corrupt_block_index") || "").trim();
+    if (raw === "") {
+      showNotice("请先填写要损坏的块序号", "info");
+      return;
+    }
+    try {
+      const resp = await fetch(
+        `/api/drill/corrupt?block_index=${encodeURIComponent(raw)}`,
+        { method: "POST" }
+      );
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({}));
+        throw new Error(body.detail ? JSON.stringify(body.detail) : `HTTP ${resp.status}`);
+      }
+      const body = await resp.json();
+      if (body.state) render(body.state);
+      else startPolling();
+    } catch (err) {
+      showNotice(`设置坏块失败：${err.message || err}`);
+    }
+  });
 
   $("switch-btn").addEventListener("click", async () => {
     const target = currentOriginVersion === "v1" ? "v2" : "v1";

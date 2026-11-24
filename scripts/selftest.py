@@ -9,6 +9,14 @@ This starts the origin and gateway services as two separate local processes
 3. origin swapped to an equal-length new version on pause -> slow reports missing
 4. origin swapped but full retention covered the tail     -> both complete
 5. manual switch while paused                            -> handled
+6. 128 MiB with per-block checking                       -> both complete,
+   <= 80 KiB digest data and <= 16 digest requests
+7. same sample, first block damaged                      -> block_failed, nothing
+   delivered, <= 8 KiB digest data
+8. same sample, mid-stream damage                        -> bad block and everything
+   after it dropped from both routes and retention
+9. per-block checking with a pause-time swap             -> digests stay on the
+   main download's ETag; only the slow route ends up short
 
 Exit code is non-zero when any expectation fails.
 """
@@ -127,6 +135,9 @@ def run_drill(base: str, **overrides) -> dict:
 
 
 def summarize(name: str, state: dict) -> dict:
+    verify = state.get("verify") or {}
+    failed = verify.get("failed_block") or {}
+    overhead = state.get("verification_overhead") or {}
     return {
         "scenario": name,
         "outcome": state["outcome"],
@@ -146,6 +157,13 @@ def summarize(name: str, state: dict) -> dict:
         "switched": state["origin_switch"]["triggered"],
         "main_requests": state["origin"]["main_requests"],
         "range_requests": state["origin"]["range_requests"],
+        "block_status": verify.get("status"),
+        "bad_block": (
+            f"{failed.get('start')}-{failed.get('end')}" if failed else None
+        ),
+        "verify_bytes": overhead.get("total_bytes"),
+        "verify_requests": overhead.get("requests"),
+        "manifest_bytes": state["origin"].get("manifest_bytes_sent"),
     }
 
 
@@ -254,6 +272,111 @@ def main() -> int:
         )
         if not ok:
             failures.append("scenario 5 (manual swap during pause)")
+
+        # 6. 128 MiB with per-block checking, nothing damaged: one main
+        #    download, <= 80 KiB of digest data, <= 16 digest requests.
+        big = 128 * 1024 * 1024
+        state = run_drill(
+            svc.gateway,
+            size_bytes=big,
+            chunk_size=256 * 1024,
+            chunk_delay_ms=0,
+            retention_bytes=8 * 1024 * 1024,
+            retention_memory_bytes=4 * 1024 * 1024,
+            backfill_bytes=64 * 1024 * 1024,
+            verify_blocks=True,
+        )
+        results.append(summarize("128 MiB block-verified", state))
+        ok = (
+            state["outcome"] == "both_complete"
+            and state["verify"]["status"] == "ok"
+            and state["verify"]["verified_bytes"] == big
+            and state["fast"]["verification"]["result"] == "match"
+            and state["slow"]["verification"]["result"] == "match"
+            and state["origin"]["main_requests"] == 1
+            and state["verification_overhead"]["total_bytes"] <= 80 * 1024
+            and state["verification_overhead"]["requests"] <= 16
+        )
+        if not ok:
+            failures.append("scenario 6 (128 MiB block-verified)")
+
+        # 7. First block damaged: stop immediately, nothing reaches a route,
+        #    <= 8 KiB of digest data.
+        state = run_drill(
+            svc.gateway,
+            size_bytes=big,
+            chunk_size=256 * 1024,
+            chunk_delay_ms=0,
+            retention_bytes=8 * 1024 * 1024,
+            retention_memory_bytes=4 * 1024 * 1024,
+            backfill_bytes=64 * 1024 * 1024,
+            corrupt_block_index=0,
+        )
+        results.append(summarize("128 MiB first block damaged", state))
+        failed = state["verify"]["failed_block"] or {}
+        ok = (
+            state["outcome"] == "block_failed"
+            and failed.get("kind") == "digest_mismatch"
+            and failed.get("start") == 0
+            and failed.get("end") == 64 * 1024 - 1
+            and state["fast"]["received_bytes"] == 0
+            and state["slow"]["received_bytes"] == 0
+            and state["slow"]["resumed"] is False
+            and state["verification_overhead"]["total_bytes"] <= 8 * 1024
+        )
+        if not ok:
+            failures.append("scenario 7 (first block damaged)")
+
+        # 8. Mid-stream damage: the bad block and everything after it is
+        #    dropped; both routes keep exactly the verified prefix.
+        state = run_drill(
+            svc.gateway,
+            size_bytes=big,
+            chunk_size=256 * 1024,
+            chunk_delay_ms=0,
+            retention_bytes=8 * 1024 * 1024,
+            retention_memory_bytes=4 * 1024 * 1024,
+            backfill_bytes=64 * 1024 * 1024,
+            corrupt_block_index=100,
+        )
+        results.append(summarize("128 MiB mid-stream damage", state))
+        failed = state["verify"]["failed_block"] or {}
+        ok = (
+            state["outcome"] == "block_failed"
+            and failed.get("index") == 100
+            and failed.get("start") == 100 * 64 * 1024
+            and state["fast"]["received_bytes"] == 100 * 64 * 1024
+            and state["slow"]["received_bytes"] == 100 * 64 * 1024
+            and state["slow"]["resumed"] is False
+            and state["slow"]["backfill"]["attempted"] is False
+            and state["retention"]["peak_bytes"] == 0
+        )
+        if not ok:
+            failures.append("scenario 8 (mid-stream damage)")
+
+        # 9. Block checking plus a pause-time swap: digests still come from
+        #    the main download's strong ETag, so the backfill is rejected for
+        #    the version mismatch (not for missing digests) and only the slow
+        #    route ends up short.
+        state = run_drill(
+            svc.gateway,
+            retention_bytes=8 * 1024,
+            retention_memory_bytes=4 * 1024,
+            backfill_bytes=1024 * 1024,
+            verify_blocks=True,
+            auto_switch_on_pause=True,
+        )
+        results.append(summarize("block-verified, swap on pause", state))
+        ok = (
+            state["outcome"] == "slow_missing"
+            and state["verify"]["status"] == "ok"
+            and state["verify"]["manifest"]["etag"] == state["main"]["etag"]
+            and state["slow"]["backfill"]["status"] == "rejected"
+            and state["fast"]["verification"]["result"] == "match"
+            and state["origin"]["main_requests"] == 1
+        )
+        if not ok:
+            failures.append("scenario 9 (block-verified, swap on pause)")
 
     print(json.dumps(results, indent=2, ensure_ascii=False))
     print()
